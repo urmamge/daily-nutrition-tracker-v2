@@ -18,6 +18,7 @@ import { IconMoon, IconSalad, IconSun } from "@tabler/icons-react";
 import type { SyncStatus } from "../shared/types.ts";
 import { DayView } from "./components/DayView.tsx";
 import { HistoryView } from "./components/HistoryView.tsx";
+import { api } from "./api.ts";
 import { notifyError, todayIso } from "./format.ts";
 
 type View = "log" | "history";
@@ -33,7 +34,15 @@ function useSyncStatus(): SyncStatus | null {
       lastError.current = next.error;
       setStatus(next);
     });
-    return () => events.close();
+    // Pick up anything logged on the website when you come back to the window.
+    const onFocus = () => document.visibilityState === "visible" && api.syncNow().catch(() => {});
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      events.close();
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
   }, []);
   return status;
 }
@@ -43,6 +52,7 @@ export function App() {
   const [date, setDate] = useState(todayIso);
   const [logVersion, setLogVersion] = useState(0);
   const sync = useSyncStatus();
+  const dataVersion = sync?.dataVersion ?? 0;
   const { toggleColorScheme } = useMantineColorScheme();
   const scheme = useComputedColorScheme("light");
 
@@ -87,11 +97,11 @@ export function App() {
         <Container size="xl" pb="xl">
           {/* Both views stay mounted so search results survive switching tabs. */}
           <Box display={view === "log" ? undefined : "none"}>
-            <DayView date={date} onDateChange={setDate} onLogChanged={() => setLogVersion((v) => v + 1)} />
+            <DayView date={date} dataVersion={dataVersion} onDateChange={setDate} onLogChanged={() => setLogVersion((v) => v + 1)} />
           </Box>
           <Box display={view === "history" ? undefined : "none"}>
             <HistoryView
-              logVersion={logVersion}
+              logVersion={logVersion + dataVersion}
               sync={sync}
               onOpenDay={(d) => {
                 setDate(d);

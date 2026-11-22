@@ -50,6 +50,8 @@ export interface SyncStatus {
   busy: boolean;
   message: string;
   error: string | null;
+  /** Increases when a sync pulled in changes made on another device. */
+  dataVersion: number;
   savedUrl: string;
   savedAnonKey: string;
 }

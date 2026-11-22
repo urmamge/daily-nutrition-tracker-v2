@@ -12,18 +12,20 @@ import { FoodLog } from "./FoodLog.tsx";
 
 interface Props {
   date: string;
+  /** Changes when a sync pulled in edits from the website. */
+  dataVersion: number;
   onDateChange: (date: string) => void;
   onLogChanged: () => void;
 }
 
-export function DayView({ date, onDateChange, onLogChanged }: Props) {
+export function DayView({ date, dataVersion, onDateChange, onLogChanged }: Props) {
   const [day, setDay] = useState<DayLog | null>(null);
   const [selected, setSelected] = useState<Food | null>(null);
 
   const load = useCallback(() => {
     api.day(date).then(setDay, (e) => notifyError(e, "Could not load the food log"));
   }, [date]);
-  useEffect(load, [load]);
+  useEffect(load, [load, dataVersion]);
 
   const changed = () => {
     load();
@@ -64,7 +66,7 @@ export function DayView({ date, onDateChange, onLogChanged }: Props) {
 
       <Grid gap="lg" align="flex-start">
         <Grid.Col span={{ base: 12, md: 7 }}>
-          <FoodFinder selected={selected} onSelect={setSelected} />
+          <FoodFinder selected={selected} onSelect={setSelected} dataVersion={dataVersion} />
         </Grid.Col>
         <Grid.Col span={{ base: 12, md: 5 }}>
           <Stack gap="lg">

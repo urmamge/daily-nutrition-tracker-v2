@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { SyncStatus } from "../shared/types.ts";
-import { APP_DIR, clearPendingDeletions, syncSnapshot, type SyncEntry } from "./db.ts";
+import * as store from "./db.ts";
+import { APP_DIR, type SyncEntry, type SyncFood } from "./db.ts";
 
 const CONFIG_PATH = join(APP_DIR, "supabase.json");
 const SESSION_PATH = join(APP_DIR, "supabase.session");
@@ -90,7 +91,17 @@ async function refresh(s: Session): Promise<void> {
   await saveSession(s);
 }
 
-async function supabaseRequest(s: Session, method: string, path: string, body?: unknown, prefer?: string): Promise<void> {
+class SupabaseError extends Error {
+  readonly status: number;
+  readonly detail: string;
+  constructor(status: number, detail: string) {
+    super(`Supabase request failed (${status}): ${detail}`);
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function supabaseRequest(s: Session, method: string, path: string, body?: unknown, prefer?: string): Promise<any> {
   const send = () =>
     fetch(s.url + path, {
       method,
@@ -108,8 +119,24 @@ async function supabaseRequest(s: Session, method: string, path: string, body?: 
     await refresh(s);
     res = await send();
   }
-  if (!res.ok) throw new Error(`Supabase request failed (${res.status}): ${await res.text()}`);
+  const text = await res.text();
+  if (!res.ok) throw new SupabaseError(res.status, text);
+  return text ? JSON.parse(text) : null;
 }
+
+/** GETs every row of a table for this account, paging past PostgREST's 1000-row limit. */
+async function fetchAll<T>(s: Session, table: string, select: string, order: string): Promise<T[]> {
+  const all: T[] = [];
+  const pageSize = 1000;
+  for (let offset = 0; ; offset += pageSize) {
+    const qs = new URLSearchParams({ select, user_id: `eq.${s.user_id}`, order, limit: String(pageSize), offset: String(offset) });
+    const rows: T[] = await supabaseRequest(s, "GET", `/rest/v1/${table}?${qs}`);
+    all.push(...rows);
+    if (rows.length < pageSize) return all;
+  }
+}
+
+const ENTRY_COLUMNS = "sync_id,date,food_name,grams,calories,protein,carbs,fat";
 
 async function pushEntries(s: Session, entries: SyncEntry[]): Promise<void> {
   for (let i = 0; i < entries.length; i += 500) {
@@ -125,9 +152,68 @@ async function pushEntries(s: Session, entries: SyncEntry[]): Promise<void> {
 }
 
 async function deleteRemote(s: Session, syncIds: string[]): Promise<void> {
-  if (!syncIds.length) return;
-  const qs = new URLSearchParams({ sync_id: `in.(${syncIds.join(",")})`, user_id: `eq.${s.user_id}` });
-  await supabaseRequest(s, "DELETE", `/rest/v1/nutrition_entries?${qs}`);
+  for (let i = 0; i < syncIds.length; i += 100) {
+    const qs = new URLSearchParams({ sync_id: `in.(${syncIds.slice(i, i + 100).join(",")})`, user_id: `eq.${s.user_id}` });
+    await supabaseRequest(s, "DELETE", `/rest/v1/nutrition_entries?${qs}`);
+  }
+}
+
+/** Two-way entry sync. Returns how many local rows changed because of edits made elsewhere. */
+async function syncEntries(s: Session): Promise<{ changed: number; total: number }> {
+  // 1. Deletions made here, so they are not pulled back down.
+  const deletions = store.pendingEntryDeletions();
+  await deleteRemote(s, deletions);
+  store.clearPendingDeletions(deletions);
+  // 2. Pull: add entries logged on the website, drop ones deleted there.
+  const remote = await fetchAll<SyncEntry>(s, "nutrition_entries", ENTRY_COLUMNS, "sync_id");
+  const changed = store.mergeRemoteEntries(remote);
+  // 3. Push entries logged here since the last sync.
+  const fresh = store.unsyncedEntries();
+  await pushEntries(s, fresh);
+  store.markEntriesSynced(fresh.map((e) => e.sync_id));
+  return { changed, total: remote.length + fresh.length };
+}
+
+interface RemoteFood extends SyncFood {
+  id: number;
+}
+
+const isMissingTable = (e: unknown) =>
+  e instanceof SupabaseError && (e.status === 404 || /PGRST205|42P01/.test(e.detail));
+
+/** Two-way sync of saved custom foods; returns null when the custom_foods table has not been created yet. */
+async function syncFoods(s: Session): Promise<{ changed: number; total: number } | null> {
+  let remote: RemoteFood[];
+  try {
+    remote = await fetchAll<RemoteFood>(s, "custom_foods", "id,name,brand,calories,protein,carbs,fat", "id");
+  } catch (e) {
+    if (isMissingTable(e)) return null;
+    throw e;
+  }
+  const deletions = store.pendingFoodDeletions();
+  const deleting = new Set(deletions);
+  const ids = remote.filter((f) => deleting.has(store.foodKey(f))).map((f) => f.id);
+  if (ids.length) {
+    const qs = new URLSearchParams({ id: `in.(${ids.join(",")})`, user_id: `eq.${s.user_id}` });
+    await supabaseRequest(s, "DELETE", `/rest/v1/custom_foods?${qs}`);
+  }
+  store.clearPendingFoodDeletions(deletions);
+  remote = remote.filter((f) => !deleting.has(store.foodKey(f)));
+
+  const changed = store.mergeRemoteFoods(remote);
+  const remoteKeys = new Set(remote.map(store.foodKey));
+  const fresh = store.unsyncedFoods().filter((f) => !remoteKeys.has(store.foodKey(f)));
+  for (const f of fresh) {
+    const row = { user_id: s.user_id, name: f.name, brand: f.brand ?? "", calories: f.calories, protein: f.protein, carbs: f.carbs, fat: f.fat };
+    try {
+      await supabaseRequest(s, "POST", "/rest/v1/custom_foods", row, "return=minimal");
+    } catch (e) {
+      // 409: saved from another device in the meantime; the next sync links them up.
+      if (!(e instanceof SupabaseError && e.status === 409)) throw e;
+    }
+  }
+  store.markFoodsSynced(fresh.map(store.foodKey));
+  return { changed, total: remote.length + fresh.length };
 }
 
 // ---- State machine ------------------------------------------------------------------------
@@ -137,6 +223,8 @@ let busy = false;
 let pending = false;
 let message = "Website sync is not connected.";
 let lastError: string | null = null;
+// Bumped whenever a sync changes local data, so the window knows to reload.
+let dataVersion = 0;
 const listeners = new Set<(s: SyncStatus) => void>();
 const idleWaiters: (() => void)[] = [];
 
@@ -147,6 +235,7 @@ export async function getSyncStatus(): Promise<SyncStatus> {
     busy,
     message,
     error: lastError,
+    dataVersion,
     savedUrl: config.url ?? "",
     savedAnonKey: config.anon_key ?? "",
   };
@@ -176,18 +265,19 @@ async function run(startMessage: string, prepare: () => Promise<Session>): Promi
   lastError = null;
   message = startMessage;
   void emit();
-  const { entries, deletions } = syncSnapshot();
   try {
     const s = await prepare();
     session = s;
-    await pushEntries(s, entries);
-    await deleteRemote(s, deletions);
+    const entries = await syncEntries(s);
+    const foods = await syncFoods(s);
+    if (entries.changed || foods?.changed) dataVersion++;
     await saveSession(s);
-    clearPendingDeletions(deletions);
-    message = `Website synced: ${entries.length} food entries.`;
+    message =
+      `Website synced: ${entries.total} food entries` +
+      (foods ? `, ${foods.total} saved foods.` : ". Saved foods are not syncing yet: run custom_foods.sql in Supabase.");
   } catch (e) {
     lastError = e instanceof Error ? e.message : String(e);
-    message = "Website sync failed; local history is unchanged.";
+    message = "Website sync failed; it will retry automatically.";
   } finally {
     busy = false;
   }
@@ -246,3 +336,7 @@ export async function restoreSavedSession(): Promise<void> {
     return s;
   });
 }
+
+// Pull changes made on the website regularly while signed in.
+const PERIODIC_SYNC_MS = 2 * 60_000;
+setInterval(() => void requestSync(), PERIODIC_SYNC_MS).unref();

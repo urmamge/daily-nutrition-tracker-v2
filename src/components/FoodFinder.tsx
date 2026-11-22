@@ -48,9 +48,10 @@ type Sort = { key: SortKey; desc: boolean } | null;
 interface Props {
   selected: Food | null;
   onSelect: (food: Food) => void;
+  dataVersion: number;
 }
 
-export function FoodFinder({ selected, onSelect }: Props) {
+export function FoodFinder({ selected, onSelect, dataVersion }: Props) {
   const [tab, setTab] = useState<string | null>("search");
   const [customFoods, setCustomFoods] = useState<Food[]>([]);
   const [creating, setCreating] = useState(false);
@@ -58,7 +59,7 @@ export function FoodFinder({ selected, onSelect }: Props) {
   const loadCustomFoods = useCallback(() => {
     api.customFoods().then(setCustomFoods, (e) => notifyError(e, "Could not load your saved foods"));
   }, []);
-  useEffect(loadCustomFoods, [loadCustomFoods]);
+  useEffect(loadCustomFoods, [loadCustomFoods, dataVersion]);
 
   const savedKeys = useMemo(() => new Set(customFoods.map(foodKey)), [customFoods]);
 

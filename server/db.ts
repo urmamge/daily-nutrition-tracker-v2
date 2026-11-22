@@ -46,6 +46,15 @@ db.exec(`CREATE TABLE IF NOT EXISTS custom_foods (
     UNIQUE(name, brand)
 )`);
 
+// Two-way website sync: `synced` marks rows known to exist in Supabase, so a row that later disappears from Supabase
+// was deleted on the website (and is removed here), while unsynced rows are new local ones still to be uploaded.
+for (const table of ["entries", "custom_foods"]) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name);
+  if (!cols.includes("synced")) db.exec(`ALTER TABLE ${table} ADD COLUMN synced INTEGER NOT NULL DEFAULT 0`);
+}
+// Saved foods are matched across devices by name + brand (case-insensitive), see foodKey().
+db.exec("CREATE TABLE IF NOT EXISTS pending_food_deletions (food_key TEXT PRIMARY KEY)");
+
 const DAY_MS = 86_400_000;
 
 export function isIsoDate(value: unknown): value is string {
@@ -124,7 +133,11 @@ export function saveCustomFood(food: Food): boolean {
 }
 
 export function removeCustomFood(id: number): boolean {
-  return Number(db.prepare("DELETE FROM custom_foods WHERE id=?").run(id).changes) > 0;
+  const row = db.prepare("SELECT name, brand, synced FROM custom_foods WHERE id=?").get(id);
+  if (!row) return false;
+  if (row.synced) db.prepare("INSERT OR IGNORE INTO pending_food_deletions(food_key) VALUES(?)").run(foodKey(row as any));
+  db.prepare("DELETE FROM custom_foods WHERE id=?").run(id);
+  return true;
 }
 
 export function getHistory(weeks: number, end: string): HistoryResult {
@@ -200,17 +213,142 @@ export interface SyncEntry extends Nutrients {
   grams: number;
 }
 
-export function syncSnapshot(): { entries: SyncEntry[]; deletions: string[] } {
-  return {
-    entries: db
-      .prepare("SELECT sync_id,date,food_name,grams,calories,protein,carbs,fat FROM entries")
-      .all()
-      .map((r) => ({ ...r }) as unknown as SyncEntry),
-    deletions: db.prepare("SELECT sync_id FROM pending_sync_deletions").all().map((r) => r.sync_id as string),
-  };
+export interface SyncFood extends Nutrients {
+  name: string;
+  brand: string;
+}
+
+export function foodKey(f: { name: string; brand?: string | null }): string {
+  return `${f.name.trim().toLowerCase()}|${(f.brand ?? "").trim().toLowerCase()}`;
+}
+
+function transaction<T>(fn: () => T): T {
+  db.exec("BEGIN");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+// ---- Entries ----
+
+export function pendingEntryDeletions(): string[] {
+  return db.prepare("SELECT sync_id FROM pending_sync_deletions").all().map((r) => r.sync_id as string);
 }
 
 export function clearPendingDeletions(syncIds: string[]): void {
   const stmt = db.prepare("DELETE FROM pending_sync_deletions WHERE sync_id=?");
   for (const id of syncIds) stmt.run(id);
+}
+
+/** Local entries not yet uploaded. */
+export function unsyncedEntries(): SyncEntry[] {
+  return db
+    .prepare("SELECT sync_id,date,food_name,grams,calories,protein,carbs,fat FROM entries WHERE synced=0")
+    .all()
+    .map((r) => ({ ...r }) as unknown as SyncEntry);
+}
+
+export function markEntriesSynced(syncIds: string[]): void {
+  const stmt = db.prepare("UPDATE entries SET synced=1 WHERE sync_id=?");
+  transaction(() => syncIds.forEach((id) => stmt.run(id)));
+}
+
+/**
+ * Applies the full list of the account's Supabase entries: adds entries logged elsewhere and removes synced entries
+ * that were deleted elsewhere. Returns the number of local rows changed.
+ */
+export function mergeRemoteEntries(remote: SyncEntry[]): number {
+  return transaction(() => {
+    const remoteIds = new Set(remote.map((r) => r.sync_id));
+    const pending = new Set(pendingEntryDeletions());
+    const local = new Map(
+      db.prepare("SELECT sync_id, synced FROM entries").all().map((r) => [r.sync_id as string, Number(r.synced)]),
+    );
+    let changes = 0;
+    const insert = db.prepare(
+      `INSERT INTO entries(date,food_id,food_name,grams,calories,protein,carbs,fat,sync_id,synced)
+       VALUES(?,NULL,?,?,?,?,?,?,?,1)`,
+    );
+    for (const r of remote) {
+      if (local.has(r.sync_id)) {
+        if (!local.get(r.sync_id)) db.prepare("UPDATE entries SET synced=1 WHERE sync_id=?").run(r.sync_id);
+        continue;
+      }
+      if (pending.has(r.sync_id)) continue;
+      insert.run(r.date, r.food_name, r.grams, r.calories, r.protein, r.carbs, r.fat, r.sync_id);
+      changes++;
+    }
+    const del = db.prepare("DELETE FROM entries WHERE sync_id=?");
+    for (const [syncId, synced] of local) {
+      if (synced && !remoteIds.has(syncId)) {
+        del.run(syncId);
+        changes++;
+      }
+    }
+    return changes;
+  });
+}
+
+// ---- Saved custom foods ----
+
+export function pendingFoodDeletions(): string[] {
+  return db.prepare("SELECT food_key FROM pending_food_deletions").all().map((r) => r.food_key as string);
+}
+
+export function clearPendingFoodDeletions(keys: string[]): void {
+  const stmt = db.prepare("DELETE FROM pending_food_deletions WHERE food_key=?");
+  for (const k of keys) stmt.run(k);
+}
+
+export function unsyncedFoods(): SyncFood[] {
+  return db
+    .prepare("SELECT name, brand, calories, protein, carbs, fat FROM custom_foods WHERE synced=0")
+    .all()
+    .map((r) => ({ ...r }) as unknown as SyncFood);
+}
+
+export function markFoodsSynced(keys: string[]): void {
+  const wanted = new Set(keys);
+  const rows = db.prepare("SELECT id, name, brand FROM custom_foods WHERE synced=0").all();
+  const stmt = db.prepare("UPDATE custom_foods SET synced=1 WHERE id=?");
+  transaction(() => rows.forEach((r) => wanted.has(foodKey(r as any)) && stmt.run(r.id as number)));
+}
+
+/** Same as mergeRemoteEntries, for saved foods matched by name + brand. Returns the number of local rows changed. */
+export function mergeRemoteFoods(remote: SyncFood[]): number {
+  return transaction(() => {
+    const remoteKeys = new Set(remote.map(foodKey));
+    const pending = new Set(pendingFoodDeletions());
+    const local = new Map(
+      db.prepare("SELECT id, name, brand, synced FROM custom_foods").all().map((r) => [foodKey(r as any), r]),
+    );
+    let changes = 0;
+    const insert = db.prepare(
+      "INSERT OR IGNORE INTO custom_foods(name,brand,calories,protein,carbs,fat,synced) VALUES(?,?,?,?,?,?,1)",
+    );
+    for (const r of remote) {
+      const key = foodKey(r);
+      const row = local.get(key);
+      if (row) {
+        if (!row.synced) db.prepare("UPDATE custom_foods SET synced=1 WHERE id=?").run(row.id as number);
+        continue;
+      }
+      if (pending.has(key)) continue;
+      changes += Number(insert.run(r.name, r.brand ?? "", r.calories, r.protein, r.carbs, r.fat).changes);
+      local.set(key, { synced: 1 } as any);
+    }
+    const del = db.prepare("DELETE FROM custom_foods WHERE id=?");
+    for (const [key, row] of local) {
+      if (row.synced && row.id != null && !remoteKeys.has(key)) {
+        del.run(row.id as number);
+        changes++;
+      }
+    }
+    return changes;
+  });
 }

@@ -74,10 +74,16 @@ app.get("/api/custom-foods", (c) => c.json(store.listCustomFoods()));
 app.post("/api/custom-foods", async (c) => {
   const food = parseFood(await c.req.json());
   if (typeof food === "string") return c.json({ error: food }, 400);
-  return c.json({ saved: store.saveCustomFood(food) });
+  const saved = store.saveCustomFood(food);
+  if (saved) void sync.requestSync();
+  return c.json({ saved });
 });
 
-app.delete("/api/custom-foods/:id", (c) => c.json({ removed: store.removeCustomFood(Number(c.req.param("id"))) }));
+app.delete("/api/custom-foods/:id", (c) => {
+  const removed = store.removeCustomFood(Number(c.req.param("id")));
+  if (removed) void sync.requestSync();
+  return c.json({ removed });
+});
 
 app.get("/api/search", async (c) => {
   const q = (c.req.query("q") ?? "").trim();
