@@ -1,7 +1,7 @@
 import type { Food, SearchResult } from "../shared/types.ts";
 
 const API_BASE = "https://world.openfoodfacts.org/cgi/search.pl";
-// Newer Open Food Facts search service, used as a fallback and for brand autocomplete.
+// Newer Open Food Facts search service, used first for searches and for brand autocomplete; the classic API is the fallback.
 const SEARCH_API = "https://search.openfoodfacts.org";
 const PAGE_SIZE = 100;
 const USER_AGENT = "DailyNutritionTracker/2.0 (desktop app)";
@@ -69,14 +69,11 @@ async function newSearch(q: string, brand: string, page: number): Promise<{ prod
 
 export async function searchFoods(q: string, brand: string, page: number): Promise<SearchResult> {
   let result;
+  // The newer search service is faster and far less overloaded than the classic API, so it goes first.
   try {
+    result = await newSearch(q, brand, page);
+  } catch {
     result = await classicSearch(q, brand, page);
-  } catch (classicError) {
-    try {
-      result = await newSearch(q, brand, page);
-    } catch {
-      throw classicError;
-    }
   }
   const foods = result.products.map(toFood).filter((f): f is Food => f !== null);
   return { foods, page, hasMore: result.hasMore };
