@@ -196,12 +196,18 @@ function csvCell(value: unknown): string {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+// Excel runs a cell that starts with one of these as a formula, and anyone can edit names on Open Food Facts.
+function csvText(value: unknown): string {
+  const s = String(value);
+  return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+}
+
 export function exportCsv(): string {
   const rows = db
     .prepare("SELECT date,food_name,grams,calories,protein,carbs,fat FROM entries ORDER BY date,id")
     .all();
   const lines = [["Date", "Food", "Weight (g)", "Calories (kcal)", "Protein (g)", "Carbs (g)", "Fat (g)"]];
-  for (const r of rows) lines.push([r.date, r.food_name, r.grams, r.calories, r.protein, r.carbs, r.fat].map(String));
+  for (const r of rows) lines.push([r.date, csvText(r.food_name), r.grams, r.calories, r.protein, r.carbs, r.fat].map(String));
   // BOM so Excel opens it as UTF-8, matching the original export.
   return "﻿" + lines.map((l) => l.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }

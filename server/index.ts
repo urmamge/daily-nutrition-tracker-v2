@@ -43,6 +43,15 @@ app.onError((err, c) => {
   return c.json({ error: err.message }, 500);
 });
 
+// Any website open in a browser can send requests to 127.0.0.1, so only answer the app's own page.
+app.use("/api/*", async (c, next) => {
+  const host = c.req.header("host") ?? "";
+  const origin = c.req.header("origin");
+  if (!/^(127\.0\.0\.1|localhost):\d+$/.test(host) || (origin && origin !== `http://${host}`))
+    return c.json({ error: "Not allowed." }, 403);
+  await next();
+});
+
 app.get("/api/health", (c) => c.json({ ok: true }));
 
 app.get("/api/day/:date", (c) => {
